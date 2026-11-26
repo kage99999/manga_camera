@@ -692,6 +692,48 @@ def within_camera(obj, scene):
     return theta - angular_radius <= min(math.pi / 2, half_angle + math.radians(5))
 
 
+def _selection_descendants(scene, selected):
+    """Expand selected grouping parents without changing viewport selection."""
+    pending = [obj for obj in selected if obj.type in {'EMPTY', 'ARMATURE'}]
+    if not pending:
+        return set()
+    # Object.children searches all Blender objects; index only this scene once.
+    children = {}
+    for obj in scene.objects:
+        parent = obj.parent
+        if parent is not None and not obj.get(OWNER):
+            children.setdefault(parent, []).append(obj)
+    seen = set(pending)
+    descendants = set()
+    while pending:
+        for child in children.get(pending.pop(), ()):
+            if child not in seen:
+                seen.add(child)
+                pending.append(child)
+                descendants.add(child)
+    return descendants
+
+
+def _mesh_rigs(obj):
+    return (m.object for m in obj.modifiers if m.type == 'ARMATURE' and m.object)
+
+
+def _armature_candidates(scene, selected, descendants, child_meshes):
+    rigs = {o for o in selected if o.type == 'ARMATURE'}
+    rigs.update(r for o in selected if o.type == 'MESH' for r in _mesh_rigs(o))
+    if not child_meshes:
+        return rigs
+    # A nested rig can own the skin, but an unrelated rig outside the selected
+    # hierarchy must not pull the rest of its character into the registration.
+    rigs.update(r for o in child_meshes for r in _mesh_rigs(o) if r in descendants)
+    if not rigs:
+        return child_meshes
+    bound_rigs = {r for o in scene.objects if o.type == 'MESH' and not o.get(OWNER)
+                  for r in _mesh_rigs(o) if r in rigs}
+    # A rig used only as a transform/bone parent needs no output rig.
+    return bound_rigs | {o for o in child_meshes if not any(r in rigs for r in _mesh_rigs(o))}
+
+
 def collect_candidates(context):
     scene, settings = context.scene, context.scene.gyogan
     if settings.scope == 'SELECTED':
@@ -703,14 +745,12 @@ def collect_candidates(context):
     else:
         candidates = list(scene.objects)
     candidates = [o for o in candidates if not o.get(OWNER) and o.name in scene.objects]
+    descendants = _selection_descendants(scene, candidates) if settings.scope == 'SELECTED' else set()
+    child_meshes = {o for o in descendants if o.type == 'MESH'}
     if settings.mode == 'ARMATURE':
-        rigs = set(o for o in candidates if o.type == 'ARMATURE')
-        for obj in candidates:
-            if obj.type == 'MESH':
-                rigs.update(m.object for m in obj.modifiers if m.type == 'ARMATURE' and m.object)
-        candidates = list(rigs)
+        candidates = _armature_candidates(scene, candidates, descendants, child_meshes)
     else:
-        candidates = [o for o in candidates if o.type in {'MESH', 'CURVE'}]
+        candidates = {o for o in candidates if o.type in {'MESH', 'CURVE'}} | child_meshes
     if settings.scope == 'CAMERA':
         if settings.mode == 'ARMATURE':
             candidates = [r for r in candidates if any(
@@ -719,16 +759,16 @@ def collect_candidates(context):
         else:
             candidates = [o for o in candidates if within_camera(o, scene)]
     used = {t.source for t in settings.manual_targets}
-    manual_rigs = {t.source for t in settings.manual_targets if t.kind == 'ARMATURE'}
-    used.update(o for o in scene.objects if o.type == 'MESH' and any(
-        m.type == 'ARMATURE' and m.object in manual_rigs for m in o.modifiers))
-    return sorted((o for o in candidates if o not in used), key=lambda o: o.name)
+    manual_rigs = {t.source for t in settings.manual_targets if t.kind == 'ARMATURE' and t.source}
+    return sorted((o for o in candidates if o not in used and not (
+        manual_rigs and o.type == 'MESH' and any(r in manual_rigs for r in _mesh_rigs(o)))),
+        key=lambda o: o.name)
 
 
 class GYOGAN_OT_add(Operator):
     bl_idname = "gyogan.add_targets"
     bl_label = "対象を登録 / 追加"
-    bl_description = "設定した対象を非破壊で登録。既存のデータやアニメーションは保持します"
+    bl_description = "対象を非破壊で登録します。「選択から追加」ではエンプティ・アーマチュア配下の子・孫メッシュも含みます"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -753,10 +793,12 @@ class GYOGAN_OT_add(Operator):
         count, errors = 0, []
         for obj in candidates:
             try:
-                if settings.mode == 'MESH':
-                    (setup_curve if obj.type == 'CURVE' else setup_mesh)(scene, obj)
-                else:
+                if obj.type == 'ARMATURE':
                     setup_armature(scene, obj)
+                elif obj.type == 'CURVE':
+                    setup_curve(scene, obj)
+                else:
+                    setup_mesh(scene, obj)
                 count += 1
             except Exception as exc:
                 import traceback
@@ -930,32 +972,8 @@ class GYOGAN_PT_main(Panel):
                 layout.label(text="焦点距離は透視投影カメラで調整", icon='INFO')
         else:
             layout.label(text="焦点距離：カメラを指定してください", icon='INFO')
-        dolly.draw(layout, context)
-        layout.prop(settings, "center_mode")
-        if settings.center_mode == 'OBJECT':
-            layout.prop(settings, "center_object", text="中心オブジェクト")
-            if not settings.center_object:
-                layout.label(text="中心は未指定：従来の魚眼", icon='PIVOT_CURSOR')
-        col = layout.column()
-        col.active = settings.enabled
-        col.prop(settings, "strength", slider=True)
-        if settings.strength < 0.0:
-            col.label(text="逆方向の歪み：周辺を広げます", icon='INFO')
-        elif settings.strength > 1.0:
-            col.label(text="標準より強い魚眼で表示しています", icon='INFO')
-        col.prop(settings, "fov")
-        col.prop(settings, "zoom")
-        ellipse = col.box()
-        ellipse.label(text="魚眼の広がり（楕円）")
-        ellipse.prop(settings, "ellipse_x", slider=True)
-        ellipse.prop(settings, "ellipse_y", slider=True)
-        ellipse.operator("gyogan.reset_ellipse", icon='LOOP_BACK')
-        col.prop(settings, "near_distance")
-        if any(t.kind == 'ARMATURE' for t in settings.targets) or settings.mode == 'ARMATURE':
-            col.prop(settings, "thickness")
-        layout.operator("gyogan.reset_defaults", icon='LOOP_BACK')
         header, box = layout.panel("gyogan_targets", default_closed=False)
-        header.label(text="変形する対象")
+        header.label(text="変形対象")
         if box is not None:
             box.prop(settings, "effect_scope")
             box.prop(settings, "mode")
@@ -993,6 +1011,30 @@ class GYOGAN_PT_main(Panel):
                 box.template_list("GYOGAN_UL_targets", "", settings, "targets", settings, "active_index", rows=3)
                 box.label(text=f"現在の対象: {sum(t.active for t in settings.targets)} 件")
                 box.label(text=f"保持している手動登録: {len(settings.manual_targets)} 件")
+        layout.prop(settings, "center_mode")
+        if settings.center_mode == 'OBJECT':
+            layout.prop(settings, "center_object", text="中心オブジェクト")
+            if not settings.center_object:
+                layout.label(text="中心は未指定：従来の魚眼", icon='PIVOT_CURSOR')
+        col = layout.column()
+        col.active = settings.enabled
+        col.prop(settings, "strength", slider=True)
+        if settings.strength < 0.0:
+            col.label(text="逆方向の歪み：周辺を広げます", icon='INFO')
+        elif settings.strength > 1.0:
+            col.label(text="標準より強い魚眼で表示しています", icon='INFO')
+        col.prop(settings, "fov")
+        col.prop(settings, "zoom")
+        ellipse = col.box()
+        ellipse.label(text="魚眼の広がり（楕円）")
+        ellipse.prop(settings, "ellipse_x", slider=True)
+        ellipse.prop(settings, "ellipse_y", slider=True)
+        ellipse.operator("gyogan.reset_ellipse", icon='LOOP_BACK')
+        col.prop(settings, "near_distance")
+        if any(t.kind == 'ARMATURE' for t in settings.targets) or settings.mode == 'ARMATURE':
+            col.prop(settings, "thickness")
+        layout.operator("gyogan.reset_defaults", icon='LOOP_BACK')
+        dolly.draw(layout, context)
         presets.draw(layout, context)
         options = layout.box().column(align=True)
         options.use_property_split = False

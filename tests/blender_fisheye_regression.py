@@ -89,6 +89,9 @@ class FisheyeRegression(base.Regression):
         self.assertEqual(cls.bl_order, 45)
         layout = base.Layout()
         fish.draw(layout, bpy.context)
+        sections = ['変形対象', '魚眼の広がり（楕円）', 'ドリーズーム', '対象と魚眼設定のプリセット']
+        self.assertEqual([label for label in layout.labels if label in sections], sections)
+        self.assertNotIn('変形する対象', layout.labels)
         self.assertIn(('gyogan.remove_all', {'text': '全解除', 'icon': 'REMOVE'}), layout.operators)
         self.assertNotIn('設定', layout.labels)
         self.assertNotIn('プレビューをオフで元の形状に戻ります', layout.labels)

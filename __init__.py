@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 # ファイル名：__init__.py
 # 00漫画用Camera Position Manager
-# 変更点（1.225）:
-# - 魚眼ドリーをOFFにすると開始前のカメラに戻しドライバーを解除
+# 変更点（1.226）:
+# - 魚眼の変形対象欄を移動し、選択した親の配下のメッシュを一括登録
 
 bl_info = {
     "name": "00漫画用Camera Position Manager",
-    "version": (1, 0, 225),
+    "version": (1, 0, 226),
     "blender": (2, 80, 0),
     "category": "Object",
 }
@@ -59,5 +59,5 @@ def unregister():
 
 # -------------------------------
 # ファイル名：__init__.py
-# Version Footer: 1.225
+# Version Footer: 1.226
 # -------------------------------
