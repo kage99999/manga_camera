@@ -112,6 +112,17 @@ class FisheyeStock(FisheyeRegression):
         self.assertEqual(self.manager.saved_camera_data[0], first)
         self.assertEqual(self.manager.saved_camera_data[1]['fisheye_state']['values']['strength'], 3)
 
+    def test_recall_detaches_targets_from_named_preset(self):
+        obj = self.new_mesh('StockVsPreset')
+        engine.setup_mesh(self.scene, obj)
+        item = self.item()
+        preset_id = engine.presets.create(self.scene, name='Empty', empty=True).uuid
+        self.read(item)
+        self.assertEqual(self.settings.preset_choice, 'NONE')
+        self.assertEqual([t.source for t in self.settings.manual_targets], [obj])
+        self.assertEqual(bpy.ops.gyogan.remove_all(), {'FINISHED'})
+        self.assertFalse(engine.presets._find(self.settings, preset_id).entries)
+
     def test_off_lattice_and_legacy_switch_without_deleting_setup(self):
         obj = self.new_mesh('StockExclusive')
         engine.setup_mesh(self.scene, obj)

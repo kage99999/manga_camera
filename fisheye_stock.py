@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# Manga Camera 1.226: portable fisheye stock settings and safe restoration.
+# Manga Camera 1.229: portable fisheye stock settings and safe restoration.
 """Serialize working settings, never generated geometry or Blender RNA pointers."""
 
 import json
@@ -156,6 +156,11 @@ def capture(scene):
 
 def prepare(scene, camera, data):
     """Validate before frame/camera/lattice changes; missing references never widen scope."""
+    if hasattr(scene, 'gyogan') and hasattr(scene.gyogan, 'targets'):
+        from . import fisheye
+        if fisheye.available():
+            from .gyogan_camera import scene_mesh
+            scene_mesh.check(scene)
     if 'fisheye_state' not in data:
         return None
     state = normalize(data['fisheye_state'])
@@ -167,7 +172,7 @@ def prepare(scene, camera, data):
         raise ValueError('この環境では魚眼機能を利用できません')
     if data.get('lattice_enabled') or data.get('lattice_state', {}).get('lattice_enabled'):
         raise ValueError('魚眼とラティスの同時記録は読み込めません')
-    from .gyogan_camera import presets, dolly
+    from .gyogan_camera import OWNER, presets, dolly
     presets._check_editable(scene)
     if camera.data.type != 'PERSP':
         raise ValueError('魚眼記録には透視投影カメラが必要です')
@@ -176,10 +181,37 @@ def prepare(scene, camera, data):
         if name and obj is None:
             raise ValueError('魚眼の記録対象が見つかりません: ' + name)
         return obj
+    from .gyogan_camera.scene_mesh import ALIAS, COLLECTION_ALIAS
+    aliases = {}
+    for obj in scene.objects:
+        if obj.type == 'MESH' and obj.get(ALIAS) and not obj.get(OWNER):
+            aliases.setdefault(obj[ALIAS], []).append(obj)
+
+    def resolve_mesh(name):
+        exact = scene.objects.get(name)
+        matches = set(aliases.get(name, ()))
+        if exact:
+            matches.add(exact)
+        if len(matches) > 1:
+            raise ValueError('専用化した魚眼対象の名前が重複しています: ' + name)
+        return next(iter(matches)) if matches else resolve(name, scene.objects)
+
+    def resolve_collection(name):
+        if not name:
+            return None
+        matches = [c for c in (scene.collection, *scene.collection.children_recursive)
+                   if c.name == name or c.get(COLLECTION_ALIAS) == name]
+        if len(matches) > 1:
+            raise ValueError('専用化した対象コレクションの名前が重複しています: ' + name)
+        if not matches:
+            raise ValueError('このシーンに魚眼の対象コレクションがありません: ' + name)
+        return matches[0]
+
     resolved = {'values': state['values'],
-                'entries': [(resolve(item['name'], scene.objects), item['kind']) for item in state['entries']],
-                'center_object': resolve(state['center_object'], scene.objects),
-                'target_collection': resolve(state['target_collection'], bpy.data.collections)}
+                'entries': [(resolve_mesh(item['name']) if item['kind'] == 'MESH'
+                             else resolve(item['name'], scene.objects), item['kind']) for item in state['entries']],
+                'center_object': resolve_mesh(state['center_object']) if state['center_object'] else None,
+                'target_collection': resolve_collection(state['target_collection'])}
     resolved = presets._validate(scene, resolved)
     target = resolve(state['dolly']['target'], scene.objects)
     if scene.gyogan_dolly.active and dolly._runtime_conflict(scene):
@@ -221,8 +253,8 @@ def apply(scene, camera, plan):
     from mathutils import Vector
     from .gyogan_camera import presets, dolly, targets, cameras, sync_center_object, apply_enabled
     settings, controller = scene.gyogan, scene.gyogan_dolly
-    # Reconcile the preset selection without overwriting registered snapshots.
-    presets.save_active(scene)
+    # Stock targets are a detached working copy, not edits to the last preset.
+    presets.menu_set(settings, 0)
     with presets._batch(scene):
         presets._assign(scene, plan['resolved'])
         settings.keep_bounds_helpers = plan['keep_bounds_helpers']
@@ -257,4 +289,4 @@ def apply(scene, camera, plan):
     scene.update_tag()
 
 
-# Version Footer: 1.226
+# Version Footer: 1.229

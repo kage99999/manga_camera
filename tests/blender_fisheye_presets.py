@@ -80,12 +80,28 @@ class PresetTests(unittest.TestCase):
         self.assertEqual(self.s.preset_choice, 'NONE')
         self.assertAlmostEqual(self.s.strength, 1.2, places=5)
 
-    def test_duplicate_uses_stored_not_live(self):
-        self.s.strength = .25
-        p.create(self.scene, name='A')
+    def test_create_empty_or_inherit_and_rollback(self):
+        obj = bpy.data.objects['Cube']
+        engine.remember_manual(self.scene, obj, 'MESH')
+        self.s.effect_scope = 'CAMERA'
         self.s.strength = .9
-        result = p.create(self.scene, duplicate=True)
-        self.assertAlmostEqual(p._read(result)['values']['strength'], .25)
+        self.assertEqual(bpy.ops.gyogan.preset_add(preset_name='A', initial_targets='INHERIT'),
+                         {'FINISHED'})
+        a = self.s.active_preset_id
+        with patch.object(p, '_refresh', side_effect=RuntimeError('failed')):
+            with self.assertRaises(RuntimeError):
+                p.create(self.scene, name='Broken', empty=True)
+        self.assertEqual(len(self.s.presets), 1)
+        self.assertEqual(self.s.active_preset_id, a)
+        self.assertEqual(self.s.manual_targets[0].source, obj)
+        self.assertEqual(bpy.ops.gyogan.preset_add(preset_name='B', initial_targets='EMPTY'),
+                         {'FINISHED'})
+        self.assertEqual(len(self.s.manual_targets), 0)
+        self.assertEqual(self.s.effect_scope, 'MANUAL')
+        self.assertAlmostEqual(self.s.strength, .9)
+        self.s.preset_choice = a
+        self.assertEqual(self.s.effect_scope, 'CAMERA')
+        self.assertEqual(self.s.manual_targets[0].source, obj)
 
     def test_failure_rolls_back_live_state_and_selection(self):
         self.s.strength = .25

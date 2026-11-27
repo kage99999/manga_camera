@@ -7,8 +7,8 @@ from contextlib import contextmanager
 
 import bpy
 from bpy.app.handlers import persistent
-from bpy.props import CollectionProperty, PointerProperty, StringProperty
-from bpy.types import Operator, PropertyGroup, UIList
+from bpy.props import CollectionProperty, EnumProperty, PointerProperty, StringProperty
+from bpy.types import Operator, PropertyGroup
 
 FIELDS = ('strength', 'fov', 'zoom', 'ellipse_x', 'ellipse_y', 'near_distance',
           'thickness', 'center_mode', 'center_object', 'subdivision', 'viewport_levels',
@@ -68,10 +68,22 @@ def _store(preset, state):
     preset.settings_json = json.dumps(state['values'], ensure_ascii=False, allow_nan=False)
     for name in POINTERS:
         setattr(preset, name, state[name])
+    _store_entries(preset, state['entries'])
+
+
+def _store_entries(preset, entries):
     preset.entries.clear()
-    for source, kind in state['entries']:
+    for source, kind in entries:
         entry = preset.entries.add()
         entry.source, entry.kind = source, kind
+
+
+def targets_edited(scene):
+    """Only explicit target edits write through, never a preset/stock recall."""
+    settings = scene.gyogan
+    preset = _find(settings, settings.active_preset_id)
+    if preset is not None:
+        _store_entries(preset, ((t.source, t.kind) for t in settings.manual_targets if t.source))
 
 
 def _read(preset):
@@ -133,6 +145,7 @@ def menu_set(settings, value):
         with _batch(settings.id_data):
             settings.active_preset_id = ''
             settings.preset_index = -1
+            settings.preset_status = ''
         return
     try:
         activate(settings.id_data, settings.presets[value - 1].uuid)
@@ -223,6 +236,8 @@ def _refresh(scene):
 
 
 def _check_editable(scene):
+    from . import scene_mesh
+    scene_mesh.check(scene)
     from . import targets
     if not scene.is_editable:
         raise ValueError('読み取り専用のシーンではプリセットを変更できません')
@@ -293,19 +308,20 @@ def _unique_name(settings, base):
     return base + str(suffix)
 
 
-def create(scene, *, duplicate=False, name=''):
+def create(scene, *, empty=False, name=''):
     _check_editable(scene)
-    old = save_active(scene)
     settings = scene.gyogan
-    if duplicate and old is None:
-        raise ValueError('複製するプリセットを選択してください')
-    state = _validate(scene, _read(old) if duplicate else snapshot(scene))
-    name = _unique_name(settings, name.strip() or (old.name + ' の複製' if duplicate else 'プリセット'))
+    state = snapshot(scene)
+    if empty:
+        state['entries'] = []
+        state['values']['effect_scope'] = 'MANUAL'
+    state = _validate(scene, state)
+    name = _unique_name(settings, name.strip() or 'プリセット')
     preset = settings.presets.add()
     preset.uuid, preset.name = uuid.uuid4().hex, name
-    _store(preset, state)
     preset_id = preset.uuid
     try:
+        _store(preset, state)
         return activate(scene, preset_id)
     except Exception:
         settings.presets.remove(_index(settings, preset_id))
@@ -348,58 +364,61 @@ class _PresetOperator:
 
 class GYOGAN_OT_preset_add(_PresetOperator, Operator):
     bl_idname = 'gyogan.preset_add'
-    bl_label = '登録'
-    bl_description = '現在の対象一覧と魚眼設定をプリセットへ登録します'
+    bl_label = 'プリセット新規作成'
+    bl_description = '現在の魚眼設定を使い、登録対象を引き継ぐか空にしてプリセットを作成します'
     preset_name: StringProperty(name='プリセット名', default='プリセット')
+    initial_targets: EnumProperty(name='登録対象', items=[
+        ('INHERIT', '現在の登録状態を引継', '現在の手動登録一覧をコピーします'),
+        ('EMPTY', '空の状態で作成', '手動登録0件から開始します。元OBJは削除しません'),
+    ], default='INHERIT', options={'SKIP_SAVE'})
 
     def invoke(self, context, event):
         self.preset_name = _unique_name(context.scene.gyogan, 'プリセット')
-        return context.window_manager.invoke_props_dialog(self)
+        return context.window_manager.invoke_props_dialog(self, width=330, confirm_text='作成')
+
+    def draw(self, context):
+        self.layout.prop(self, 'preset_name')
+        self.layout.column(align=True).prop(self, 'initial_targets', expand=True)
 
     def perform(self, scene):
         if not self.preset_name.strip():
             raise ValueError('プリセット名を入力してください')
-        create(scene, name=self.preset_name)
-
-
-class GYOGAN_OT_preset_duplicate(_PresetOperator, Operator):
-    bl_idname = 'gyogan.preset_duplicate'
-    bl_label = '複製'
-    bl_description = '選択中プリセットに保存された対象と魚眼設定を複製します'
-
-    def perform(self, scene):
-        create(scene, duplicate=True)
+        create(scene, name=self.preset_name, empty=self.initial_targets == 'EMPTY')
 
 
 class GYOGAN_OT_preset_delete(_PresetOperator, Operator):
     bl_idname = 'gyogan.preset_delete'
-    bl_label = '削除'
+    bl_label = 'プリセット削除'
     bl_description = '選択中のプリセットだけを削除します。元オブジェクトは削除しません'
 
     def perform(self, scene):
         delete(scene)
 
 
-class GYOGAN_UL_presets(UIList):
-    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
-        layout.prop(item, 'name', text='', emboss=False, icon='PRESET')
-
-
 def draw(layout, context):
     from . import targets
     settings = context.scene.gyogan
     header, box = layout.panel('gyogan_presets', default_closed=False)
-    header.label(text='対象と魚眼設定のプリセット', icon='PRESET')
+    header.label(text='プリセット', icon='PRESET')
     if box is None:
         return
     box.enabled = context.scene.as_pointer() not in targets._rendering
+    active = _find(settings, settings.active_preset_id)
+    row = box.row(align=True)
+    row.use_property_split = row.use_property_decorate = False
+    row.label(text='プリセット名')
+    if active is None:
+        row.prop(settings, 'preset_choice', text='')
+    else:
+        row.prop(active, 'name', text='')
+        menu = row.row(align=True)
+        menu.ui_units_x = 1.2
+        menu.prop_menu_enum(settings, 'preset_choice', text='')
     row = box.row(align=True)
     row.operator('gyogan.preset_add', icon='ADD')
-    row.operator('gyogan.preset_duplicate', icon='DUPLICATE')
-    row.operator('gyogan.preset_delete', icon='REMOVE')
-    box.prop(settings, 'preset_choice', text='適用プリセット')
-    box.template_list('GYOGAN_UL_presets', '', settings, 'presets', settings,
-                      'preset_index', rows=3, maxrows=6)
+    remove = row.row(align=True)
+    remove.enabled = active is not None
+    remove.operator('gyogan.preset_delete', icon='REMOVE')
     if settings.preset_status:
         import textwrap
         for line in textwrap.wrap(settings.preset_status, width=26):
@@ -424,7 +443,7 @@ def _history_post(*_args):
 HANDLERS = (('save_pre', _save_pre), ('undo_post', _history_post),
             ('redo_post', _history_post))
 CLASSES = (GYOGAN_PresetEntry, GYOGAN_Preset, GYOGAN_OT_preset_add,
-           GYOGAN_OT_preset_duplicate, GYOGAN_OT_preset_delete, GYOGAN_UL_presets)
+           GYOGAN_OT_preset_delete)
 
 
 def register():

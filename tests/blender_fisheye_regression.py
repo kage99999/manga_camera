@@ -89,8 +89,11 @@ class FisheyeRegression(base.Regression):
         self.assertEqual(cls.bl_order, 45)
         layout = base.Layout()
         fish.draw(layout, bpy.context)
-        sections = ['変形対象', '魚眼の広がり（楕円）', 'ドリーズーム', '対象と魚眼設定のプリセット']
+        sections = ['変形対象', '変形設定', '魚眼の広がり（楕円）', 'ドリーズーム', 'プリセット']
         self.assertEqual([label for label in layout.labels if label in sections], sections)
+        self.assertIn('プリセット名', layout.labels)
+        self.assertEqual([op for op, _ in layout.operators if op.startswith('gyogan.preset_')],
+                         ['gyogan.preset_add', 'gyogan.preset_delete'])
         self.assertNotIn('変形する対象', layout.labels)
         self.assertIn(('gyogan.remove_all', {'text': '全解除', 'icon': 'REMOVE'}), layout.operators)
         self.assertNotIn('設定', layout.labels)
@@ -99,6 +102,46 @@ class FisheyeRegression(base.Regression):
         self.assertIn('短縮できる場合があります', ''.join(layout.labels))
         self.assertEqual([label for label in layout.labels if label.startswith('ONにすると')],
                          ['ONにすると、同じオブジェクトを再び魚眼化する際、プレビューまでの時間を短縮できる場合があります。'])
+
+    def test_deformation_controls_fold_independently(self):
+        class Layout(base.Layout):
+            def __init__(self, closed):
+                super().__init__()
+                self.closed = closed
+                self.props = set()
+                self.defaults = {}
+
+            def prop(self, data, name, **kwargs):
+                super().prop(data, name, **kwargs)
+                self.props.add(name)
+
+            def panel(self, panel_id, *, default_closed):
+                self.defaults[panel_id] = default_closed
+                return self, None if panel_id in self.closed else self
+
+        deformation = {'center_mode', 'center_object', 'strength', 'fov', 'zoom',
+                       'ellipse_x', 'ellipse_y', 'near_distance', 'thickness'}
+        self.addCleanup(setattr, self.settings, 'mode', self.settings.mode)
+        self.settings.mode = 'ARMATURE'
+        self.settings.strength = 1.25
+        for closed in (set(), {'gyogan_deformation'}, {'gyogan_targets', 'gyogan_dolly'},
+                       {'gyogan_targets', 'gyogan_deformation', 'gyogan_dolly'}):
+            with self.subTest(closed=closed):
+                layout = Layout(closed)
+                fish.draw(layout, bpy.context)
+                ops = {name for name, _ in layout.operators}
+                if 'gyogan_deformation' in closed:
+                    self.assertTrue(deformation.isdisjoint(layout.props))
+                    self.assertTrue({'gyogan.reset_defaults', 'gyogan.reset_ellipse'}.isdisjoint(ops))
+                else:
+                    self.assertTrue(deformation <= layout.props)
+                    self.assertTrue({'gyogan.reset_defaults', 'gyogan.reset_ellipse'} <= ops)
+                self.assertEqual('gyogan.add_targets' in ops, 'gyogan_targets' not in closed)
+                self.assertEqual('gyogan.dolly_toggle' in ops, 'gyogan_dolly' not in closed)
+                self.assertTrue({'camera', 'lens', 'preset_choice', 'keep_bounds_helpers'} <= layout.props)
+                self.assertEqual(layout.defaults, {'gyogan_targets': False, 'gyogan_deformation': True,
+                                                   'gyogan_dolly': False, 'gyogan_presets': False})
+                self.assertAlmostEqual(self.settings.strength, 1.25)
 
     def test_legacy_dolly_blocks_fisheye_without_partial_setup(self):
         self.scene.mpm_dolly_props.enabled = True

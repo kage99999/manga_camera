@@ -92,6 +92,9 @@ def synchronize(scene, camera=_UNSET, previous=_UNSET):
     missing_dolly = scene.gyogan_dolly.active and camera is None
     if not changed and not stale_dolly and not missing_dolly and _states.get(key) == _state(scene):
         return True
+    from . import scene_mesh
+    if scene_mesh.locked(scene):
+        return False
     _busy.add(key)
     plan = []
     committed = False

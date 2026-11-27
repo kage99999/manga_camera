@@ -333,6 +333,9 @@ def update_navigation(scene, depsgraph=None):
     settings = scene.gyogan_dolly
     if key in _editing_scenes or not settings.active or settings.navigation_version < 1:
         return False
+    from . import scene_mesh
+    if scene_mesh.locked(scene):
+        return False
     _editing_scenes.add(key)
     try:
         conflict = _runtime_conflict(scene)
@@ -402,6 +405,9 @@ def update_navigation(scene, depsgraph=None):
 def upgrade_saved(scene):
     """Move untouched 0.1.9 location drivers to free-camera delta drivers."""
     settings = scene.gyogan_dolly
+    from . import scene_mesh
+    if settings.active and scene_mesh.locked(scene):
+        return False
     if not settings.active or settings.navigation_version >= 1:
         _prime_navigation(scene)
         return False
@@ -664,6 +670,9 @@ def restore(scene):
     settings = scene.gyogan_dolly
     if not settings.active:
         return []
+    from . import scene_mesh
+    if scene_mesh.locked(scene):
+        return [scene_mesh.WARNING]
     key = scene.as_pointer()
     _editing_scenes.add(key)
     warnings = []
@@ -809,12 +818,8 @@ class GYOGAN_OT_dolly_restore(Operator):
         return {'FINISHED'}
 
 
-def draw(layout, context):
+def draw_controls(box, context):
     settings = context.scene.gyogan_dolly
-    header, box = layout.panel('gyogan_dolly', default_closed=False)
-    header.label(text='ドリーズーム', icon='CAMERA_DATA')
-    if box is None:
-        return
     target = box.row()
     target.enabled = not settings.active
     target.prop(settings, 'target')

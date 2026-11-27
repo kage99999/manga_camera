@@ -85,7 +85,11 @@ def cleanup_helper_collection(scene):
             and not root.objects and not root.children):
         settings.helper_collection = None
         settings.helper_collection_id = ''
-        bpy.data.collections.remove(root)
+        if any(root in s.collection.children_recursive for s in bpy.data.scenes if s != scene):
+            if root.name in scene.collection.children:
+                scene.collection.children.unlink(root)
+        else:
+            bpy.data.collections.remove(root)
 
 
 def update_keep_helpers(settings, _context):
@@ -98,8 +102,9 @@ def discard_bounds_helpers(scene):
     for target in scene.gyogan.targets:
         remove_bounds_proxy(target)
         # Skin evaluators have no bounds_object pointer; locate by owner + role.
-        for helper in list(bpy.data.objects):
+        for helper in list(scene.objects):
             if (helper.get(OWNER) == target.token
+                    and len(helper.users_scene) == 1
                     and helper.get('gyogan_role') == EVALUATOR_ROLE):
                 _remove_evaluator_object(helper, target.token)
         collection = target.collection
@@ -580,6 +585,10 @@ def reconcile(scene, *, prepare=True, depsgraph=None, preflight=False):
     """
     key = _key(scene)
     if _suspended or key in _busy or not hasattr(scene, 'gyogan'):
+        return
+    from . import scene_mesh
+    if scene_mesh.locked(scene):
+        _dirty.discard(key)
         return
     _busy.add(key)
     try:

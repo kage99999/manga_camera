@@ -19,7 +19,7 @@ from bpy.props import (BoolProperty, CollectionProperty, EnumProperty,
                        FloatProperty, IntProperty, PointerProperty, StringProperty)
 from bpy.types import Operator, Panel, PropertyGroup, UIList
 
-from . import nodes, armature, dolly, cameras, targets, subdivision, presets
+from . import nodes, armature, dolly, cameras, targets, subdivision, presets, scene_mesh
 
 OWNER = "gyogan_owner"
 
@@ -141,6 +141,8 @@ def active_center_object(settings):
 
 
 def sync_center_object(scene):
+    if scene_mesh.locked(scene):
+        return
     tokens = {target.token for target in scene.gyogan.targets}
     if not tokens:
         return
@@ -254,6 +256,8 @@ def restore_visibility(record, scene):
 
 
 def apply_enabled(scene):
+    if scene_mesh.locked(scene):
+        return
     _reconcile_embedded_exclusion(scene)
     settings = scene.gyogan
     global_enabled = settings.enabled and cameras.usable(scene, settings.camera)
@@ -329,6 +333,7 @@ def update_enabled(self, context):
 
 
 class GYOGAN_Settings(PropertyGroup):
+    cache_family: StringProperty(options={'HIDDEN'})
     schema: IntProperty(default=1)
     keep_bounds_helpers: BoolProperty(
         name='魚眼レンズON時に作られる補助オブジェクトを残す', default=True, options=set(),
@@ -412,7 +417,7 @@ class GYOGAN_Settings(PropertyGroup):
     active_preset_id: StringProperty(options={'HIDDEN'})
     preset_index: IntProperty(default=-1, min=-1, options=set(),
                               update=presets.update_index)
-    preset_choice: EnumProperty(name='適用プリセット', items=presets.menu_items,
+    preset_choice: EnumProperty(name='プリセット名', items=presets.menu_items,
                                 get=presets.menu_get, set=presets.menu_set, options=set())
     preset_status: StringProperty(options={'SKIP_SAVE'})
     active_index: IntProperty(default=0)
@@ -425,13 +430,15 @@ def record_modifier(target, modifier):
     record.kind = modifier.type
 
 
-def cleanup_generated(token):
+def cleanup_generated(scene, token):
     """Delete only owned IDs, never source mesh/action/shape-key data."""
-    for obj in list(bpy.data.objects):
-        if obj.get(OWNER) == token:
+    collections = list(scene.collection.children_recursive)
+    foreign = {c for other in bpy.data.scenes if other != scene for c in other.collection.children_recursive}
+    for obj in list(scene.objects):
+        if obj.get(OWNER) == token and len(obj.users_scene) == 1:
             bpy.data.objects.remove(obj, do_unlink=True)
-    for collection in list(bpy.data.collections):
-        if collection.get(OWNER) == token:
+    for collection in reversed(collections):
+        if collection not in foreign and collection.get(OWNER) == token:
             # User-added objects or nested collections must keep their links.
             if collection.objects or collection.children:
                 del collection[OWNER]
@@ -473,6 +480,7 @@ def remember_manual(scene, source, kind):
 
 
 def remove_target(scene, index, *, forget=True):
+    scene_mesh.check(scene)
     target = scene.gyogan.targets[index]
     if forget:
         for i in reversed(range(len(scene.gyogan.manual_targets))):
@@ -495,7 +503,7 @@ def remove_target(scene, index, *, forget=True):
     target.bounds_object = None
     for record in target.outputs:
         record.output = None
-    cleanup_generated(token)
+    cleanup_generated(scene, token)
     targets.cleanup_helper_collection(scene)
     scene.gyogan.targets.remove(index)
     if not scene.gyogan.targets:
@@ -534,6 +542,7 @@ def setup_mesh(scene, obj, *, manual=True):
     error = center_error(scene, active_center_object(settings), pending_mesh=obj)
     if error:
         raise ValueError(error)
+    scene_mesh.begin_cache(settings)
     target = settings.targets.add()
     target.source, target.kind, target.token = obj, 'MESH', uuid.uuid4().hex
     index = len(settings.targets) - 1
@@ -571,6 +580,7 @@ def setup_curve(scene, obj, *, manual=True):
     error = center_error(scene, active_center_object(scene.gyogan), pending_mesh=obj)
     if error:
         raise ValueError(error)
+    scene_mesh.begin_cache(scene.gyogan)
     target = scene.gyogan.targets.add()
     target.source, target.kind, target.token = obj, 'CURVE', uuid.uuid4().hex
     index = len(scene.gyogan.targets) - 1
@@ -609,6 +619,7 @@ def setup_armature(scene, rig, *, manual=True):
     used = {t.source for t in scene.gyogan.targets}
     if any(obj in used for obj in meshes):
         raise ValueError("このリグのメッシュが既に登録されています。先に取り外してください")
+    scene_mesh.begin_cache(scene.gyogan)
     target = scene.gyogan.targets.add()
     target.source, target.kind, target.token = rig, 'ARMATURE', uuid.uuid4().hex
     index = len(scene.gyogan.targets) - 1
@@ -770,6 +781,20 @@ class GYOGAN_OT_add(Operator):
     bl_label = "対象を登録 / 追加"
     bl_description = "対象を非破壊で登録します。「選択から追加」ではエンプティ・アーマチュア配下の子・孫メッシュも含みます"
     bl_options = {'REGISTER', 'UNDO'}
+    split_shared: BoolProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    def invoke(self, context, event):
+        if context.scene.gyogan.mode == 'MESH' and not scene_mesh.locked(context.scene):
+            try:
+                shared = any(o.type == 'MESH' and len(o.users_scene) > 1 for o in collect_candidates(context))
+            except ValueError:
+                shared = False
+            if shared:
+                self.split_shared = True
+                return context.window_manager.invoke_confirm(self, event,
+                    title='共有メッシュをこのシーン専用にして登録しますか？',
+                    message='形状データは共有し、OBJと必要なコレクションだけを分けます。')
+        return self.execute(context)
 
     @classmethod
     def poll(cls, context):
@@ -785,8 +810,20 @@ class GYOGAN_OT_add(Operator):
         if settings.camera.name not in scene.objects:
             self.report({'ERROR'}, "基準カメラはこのシーンに必要です")
             return {'CANCELLED'}
+        copies = {}
         try:
+            scene_mesh.check(scene)
             candidates = collect_candidates(context)
+            if self.split_shared and settings.mode == 'MESH':
+                shared = [o for o in candidates if o.type == 'MESH' and len(o.users_scene) > 1]
+                for o in shared:
+                    if not o.data.polygons or abs(o.matrix_world.determinant()) < 1e-12:
+                        raise ValueError(o.name + ' は登録できません')
+                    error = center_error(scene, active_center_object(settings), pending_mesh=o)
+                    if error:
+                        raise ValueError(error)
+                copies = scene_mesh.separate(scene, shared)
+                candidates = [copies.get(o, o) for o in candidates]
         except ValueError as exc:
             self.report({'ERROR'}, str(exc))
             return {'CANCELLED'}
@@ -809,33 +846,57 @@ class GYOGAN_OT_add(Operator):
         settings.status = f"{count} 件を追加" + (" / " + " / ".join(errors) if errors else "")
         if not candidates:
             settings.status = "未登録の対応オブジェクトがありません"
+        if count:
+            presets.targets_edited(scene)
         targets.reconcile(scene)
         self.report({'WARNING'} if errors or not candidates else {'INFO'}, settings.status)
         # A partial success remains undoable; every failed target was rolled back.
-        return {'FINISHED'} if count else {'CANCELLED'}
+        # A successful scene split also needs an Undo step if setup later fails.
+        return {'FINISHED'} if count or copies else {'CANCELLED'}
 
 
 class GYOGAN_OT_remove(Operator):
     bl_idname = "gyogan.remove_target"
     bl_label = "選択行を取り外す"
-    bl_description = "この登録の生成物だけを取り除き、元の表示へ戻します"
+    bl_description = "親エンプティ・アーマチュアの選択時は配下の登録をまとめて解除します。Shiftを押すと一覧の選択行だけを解除します"
     bl_options = {'REGISTER', 'UNDO'}
+    row_only: BoolProperty(default=False, options={'HIDDEN', 'SKIP_SAVE'})
+
+    def invoke(self, context, event):
+        self.row_only = event.shift
+        return self.execute(context)
 
     def execute(self, context):
-        settings = context.scene.gyogan
-        if settings.effect_scope != 'MANUAL':
+        scene = context.scene
+        if scene_mesh.locked(scene):
+            self.report({'WARNING'}, scene_mesh.WARNING)
             return {'CANCELLED'}
-        if settings.manual_targets:
-            index = min(settings.active_index, len(settings.manual_targets) - 1)
-            item = settings.manual_targets[index]
-            source, kind = item.source, item.kind
-            settings.manual_targets.remove(index)
-            for i in reversed(range(len(settings.targets))):
-                target = settings.targets[i]
-                if target.source == source and target.kind == kind:
-                    remove_target(context.scene, i, forget=False)
-            settings.active_index = max(0, min(index, len(settings.manual_targets) - 1))
-        settings.status = "登録を取り外しました"
+        settings = scene.gyogan
+        manual = settings.manual_targets
+        if settings.effect_scope != 'MANUAL' or not manual:
+            return {'CANCELLED'}
+        index = max(0, min(settings.active_index, len(manual) - 1))
+        parents = [o for o in context.selected_objects if o.type in {'EMPTY', 'ARMATURE'}
+                   and not o.get(OWNER)] if not self.row_only and context.mode == 'OBJECT' else []
+        if parents:
+            sources = set(parents) | {o for o in _selection_descendants(scene, parents)
+                                      if o.type in {'MESH', 'ARMATURE'}}
+            indices = [i for i, item in enumerate(manual) if item.source in sources]
+            if not indices:
+                self.report({'INFO'}, "選択した親とその配下に登録済みの対象はありません")
+                return {'CANCELLED'}
+        else:
+            indices = [index]
+        keys = {(manual[i].source, manual[i].kind) for i in indices}
+        for i in reversed(indices):
+            manual.remove(i)
+        for i in reversed(range(len(settings.targets))):
+            target = settings.targets[i]
+            if (target.source, target.kind) in keys:
+                remove_target(scene, i, forget=False)
+        settings.active_index = max(0, min(index, len(manual) - 1))
+        presets.targets_edited(scene)
+        settings.status = f"{len(indices)} 件の登録を取り外しました"
         return {'FINISHED'}
 
 
@@ -852,6 +913,9 @@ class GYOGAN_OT_toggle_preview(Operator):
 
     def execute(self, context):
         scene = context.scene
+        if scene_mesh.locked(scene):
+            self.report({'WARNING'}, scene_mesh.WARNING)
+            return {'CANCELLED'}
         if not scene.gyogan.enabled and getattr(scene, 'mpm_lattice_management_enabled', False):
             self.report({'WARNING'}, 'ラティスをOFFにしてから魚眼をONにしてください')
             return {'CANCELLED'}
@@ -869,14 +933,50 @@ class GYOGAN_OT_remove_all(Operator):
                       "他のプリセット・元メッシュ・リグ・アニメーションは保持されます")
     bl_options = {'REGISTER', 'UNDO'}
 
+    def invoke(self, context, event):
+        if scene_mesh.locked(context.scene):
+            return context.window_manager.invoke_confirm(self, event, title='コピー先の魚眼を全解除しますか？',
+                message='共有メッシュはこのシーン専用に分けてから解除します。元シーンは変更しません。')
+        return self.execute(context)
+
     def execute(self, context):
+        if scene_mesh.locked(context.scene):
+            try:
+                scene_mesh.separate(context.scene, discard=True)
+            except (ValueError, RuntimeError) as exc:
+                self.report({'WARNING'}, str(exc))
+                return {'CANCELLED'}
         context.scene.gyogan.enabled = False
         while context.scene.gyogan.targets:
             remove_target(context.scene, len(context.scene.gyogan.targets)-1)
         context.scene.gyogan.manual_targets.clear()
-        presets.save_active(context.scene)
+        presets.targets_edited(context.scene)
         context.scene.gyogan.auto_status = ''
         context.scene.gyogan.status = "現在の登録と生成物を取り外しました。他のプリセットは保持しています"
+        return {'FINISHED'}
+
+
+class GYOGAN_OT_separate_scene_mesh(Operator):
+    bl_idname = 'gyogan.separate_scene_mesh'
+    bl_label = '魚眼メッシュをシーン専用化'
+    bl_description = 'コピー元の魚眼を変更せず、このシーンのメッシュ登録を作り直します'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event, title=self.bl_label,
+            message='コピー先のOBJと必要なコレクションを分けます。メッシュ形状は共有のままです。')
+
+    def execute(self, context):
+        try:
+            scene = context.scene
+            shared = [e.source for e in scene.gyogan.manual_targets
+                      if e.kind == 'MESH' and e.source and len(e.source.users_scene) > 1]
+            scene_mesh.separate(scene, shared)
+        except (ValueError, RuntimeError) as exc:
+            self.report({'WARNING'}, str(exc))
+            return {'CANCELLED'}
+        cameras.synchronize(context.scene)
+        targets.reconcile(context.scene)
         return {'FINISHED'}
 
 
@@ -941,6 +1041,20 @@ class GYOGAN_UL_targets(UIList):
                      icon={'ARMATURE': 'ARMATURE_DATA', 'CURVE': 'CURVE_DATA'}.get(item.kind, 'MESH_DATA'))
 
 
+def _section_body(layout, panel_id, title, *, icon='NONE', default_closed=False):
+    header, body = layout.panel(panel_id, default_closed=default_closed)
+    # Native layout panels have a built-in indent. Collapse that prefix, then
+    # draw the same disclosure at normal size; Blender still owns the hit area.
+    header.scale_x = 0.01
+    caption = header.row(align=True)
+    caption.scale_x = 1.0 / header.scale_x
+    arrow = caption.row(align=True)
+    arrow.ui_units_x = 0.8
+    arrow.label(text="", icon='RIGHTARROW' if body is None else 'DOWNARROW_HLT')
+    caption.label(text=title, icon=icon)
+    return body
+
+
 class GYOGAN_PT_main(Panel):
     bl_label = bl_info["name"] + " v" + ".".join(map(str, bl_info["version"]))
     bl_idname = "GYOGAN_PT_main"
@@ -950,6 +1064,15 @@ class GYOGAN_PT_main(Panel):
 
     def draw(self, context):
         layout, settings = self.layout, context.scene.gyogan
+        if scene_mesh.locked(context.scene):
+            layout.label(text='シーンコピーの魚眼を保護中', icon='LOCKED')
+            if all(t.kind == 'MESH' for t in settings.targets):
+                layout.label(text='コピー先でメッシュを専用化してください')
+                layout.operator('gyogan.separate_scene_mesh')
+            else:
+                layout.label(text='人物・カーブの専用化は未対応です')
+            layout.operator('gyogan.remove_all', text='コピー先の魚眼を全解除')
+            return
         layout.use_property_split = True
         preview = layout.column()
         preview.use_property_split = False
@@ -972,9 +1095,12 @@ class GYOGAN_PT_main(Panel):
                 layout.label(text="焦点距離は透視投影カメラで調整", icon='INFO')
         else:
             layout.label(text="焦点距離：カメラを指定してください", icon='INFO')
-        header, box = layout.panel("gyogan_targets", default_closed=False)
-        header.label(text="変形対象")
+        box = _section_body(layout, "gyogan_targets", "変形対象")
         if box is not None:
+            if len(bpy.data.scenes) > 1 and any(
+                    e.kind == 'MESH' and e.source and len(e.source.users_scene) > 1
+                    for e in settings.manual_targets):
+                box.operator('gyogan.separate_scene_mesh')
             box.prop(settings, "effect_scope")
             box.prop(settings, "mode")
             if settings.effect_scope == 'MANUAL':
@@ -1011,30 +1137,34 @@ class GYOGAN_PT_main(Panel):
                 box.template_list("GYOGAN_UL_targets", "", settings, "targets", settings, "active_index", rows=3)
                 box.label(text=f"現在の対象: {sum(t.active for t in settings.targets)} 件")
                 box.label(text=f"保持している手動登録: {len(settings.manual_targets)} 件")
-        layout.prop(settings, "center_mode")
-        if settings.center_mode == 'OBJECT':
-            layout.prop(settings, "center_object", text="中心オブジェクト")
-            if not settings.center_object:
-                layout.label(text="中心は未指定：従来の魚眼", icon='PIVOT_CURSOR')
-        col = layout.column()
-        col.active = settings.enabled
-        col.prop(settings, "strength", slider=True)
-        if settings.strength < 0.0:
-            col.label(text="逆方向の歪み：周辺を広げます", icon='INFO')
-        elif settings.strength > 1.0:
-            col.label(text="標準より強い魚眼で表示しています", icon='INFO')
-        col.prop(settings, "fov")
-        col.prop(settings, "zoom")
-        ellipse = col.box()
-        ellipse.label(text="魚眼の広がり（楕円）")
-        ellipse.prop(settings, "ellipse_x", slider=True)
-        ellipse.prop(settings, "ellipse_y", slider=True)
-        ellipse.operator("gyogan.reset_ellipse", icon='LOOP_BACK')
-        col.prop(settings, "near_distance")
-        if any(t.kind == 'ARMATURE' for t in settings.targets) or settings.mode == 'ARMATURE':
-            col.prop(settings, "thickness")
-        layout.operator("gyogan.reset_defaults", icon='LOOP_BACK')
-        dolly.draw(layout, context)
+        box = _section_body(layout, "gyogan_deformation", "変形設定", default_closed=True)
+        if box is not None:
+            box.prop(settings, "center_mode")
+            if settings.center_mode == 'OBJECT':
+                box.prop(settings, "center_object", text="中心オブジェクト")
+                if not settings.center_object:
+                    box.label(text="中心は未指定：従来の魚眼", icon='PIVOT_CURSOR')
+            col = box.column()
+            col.active = settings.enabled
+            col.prop(settings, "strength", slider=True)
+            if settings.strength < 0.0:
+                col.label(text="逆方向の歪み：周辺を広げます", icon='INFO')
+            elif settings.strength > 1.0:
+                col.label(text="標準より強い魚眼で表示しています", icon='INFO')
+            col.prop(settings, "fov")
+            col.prop(settings, "zoom")
+            ellipse = col.box()
+            ellipse.label(text="魚眼の広がり（楕円）")
+            ellipse.prop(settings, "ellipse_x", slider=True)
+            ellipse.prop(settings, "ellipse_y", slider=True)
+            ellipse.operator("gyogan.reset_ellipse", icon='LOOP_BACK')
+            col.prop(settings, "near_distance")
+            if settings.mode == 'ARMATURE' or any(t.kind == 'ARMATURE' for t in settings.targets):
+                col.prop(settings, "thickness")
+            box.operator("gyogan.reset_defaults", icon='LOOP_BACK')
+        box = _section_body(layout, "gyogan_dolly", "ドリーズーム", icon='CAMERA_DATA')
+        if box is not None:
+            dolly.draw_controls(box, context)
         presets.draw(layout, context)
         options = layout.box().column(align=True)
         options.use_property_split = False
@@ -1045,6 +1175,8 @@ class GYOGAN_PT_main(Panel):
 
 
 def upgrade_saved_warps(scene):
+    if scene_mesh.locked(scene):
+        return
     error = center_error(scene, active_center_object(scene.gyogan))
     if error:
         scene.gyogan.center_object = None
@@ -1086,7 +1218,7 @@ def load_post(_):
 
 CLASSES = presets.CLASSES + (GYOGAN_Visibility, GYOGAN_Output, GYOGAN_Modifier, GYOGAN_Target, GYOGAN_ManualTarget,
            GYOGAN_Settings, GYOGAN_OT_add, GYOGAN_OT_remove,
-           GYOGAN_OT_toggle_preview, GYOGAN_OT_remove_all,
+           GYOGAN_OT_toggle_preview, GYOGAN_OT_remove_all, GYOGAN_OT_separate_scene_mesh,
            GYOGAN_OT_reset_ellipse, GYOGAN_OT_reset_defaults,
            GYOGAN_UL_targets, GYOGAN_PT_main)
 
