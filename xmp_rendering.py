@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 # ファイル名：xmp_rendering.py
 # 00漫画用Camera Position Manager
-# 変更点（1.230）:
+# 変更点（1.231）:
 # - コンポジット出力先が設定フォルダ外の場合はレンダリング開始前に中止
 
 import bpy
@@ -25,7 +25,7 @@ from . import fisheye
 # =========================
 # 定数
 # =========================
-ADDON_VERSION_STR = "1.230"
+ADDON_VERSION_STR = "1.231"
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _XMP_KEYWORD = "XML:com.adobe.xmp"
 _RENDER_OPERATOR_ID = "camera.render_with_xmp"
@@ -640,5 +640,5 @@ def unregister_xmp_rendering():
 
 # -------------------------------
 # ファイル名：xmp_rendering.py
-# Version Footer: 1.230
+# Version Footer: 1.231
 # -------------------------------

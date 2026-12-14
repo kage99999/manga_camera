@@ -218,21 +218,21 @@ def _animation_state(animation):
                   for track in animation.nla_tracks))
 
 
-def _modifier_state(modifier, animated_paths):
-    values = [modifier.type, modifier.persistent_uid]
-    for prop in modifier.bl_rna.properties:
+def _rna_state(owner, animated_paths):
+    values = []
+    for prop in owner.bl_rna.properties:
         if prop.identifier in {'rna_type', 'name', 'persistent_uid', 'is_active', 'show_expanded'}:
             continue
         if prop.is_readonly:
             continue
-        if modifier.path_from_id(prop.identifier) in animated_paths:
+        if animated_paths and owner.path_from_id(prop.identifier) in animated_paths:
             # The copy shares Actions/NLA read-only, and copies drivers. Their
             # evaluated values must not rebuild the copy on every frame.
             continue
         if prop.type not in {'BOOLEAN', 'INT', 'FLOAT', 'STRING', 'ENUM', 'POINTER'}:
             continue
         try:
-            value = getattr(modifier, prop.identifier)
+            value = getattr(owner, prop.identifier)
             if getattr(prop, 'is_array', False):
                 value = tuple(value)
             elif prop.type == 'POINTER':
@@ -240,8 +240,28 @@ def _modifier_state(modifier, animated_paths):
             values.append((prop.identifier, value))
         except (AttributeError, ReferenceError, TypeError):
             continue
-    # Geometry Nodes modifier input sockets are ID properties, not RNA fields.
-    for name in modifier.keys() if modifier.type == 'NODES' else ():
+    return tuple(values)
+
+
+def _modifier_state(modifier, animated_paths):
+    values = [modifier.type, modifier.persistent_uid, _rna_state(modifier, animated_paths)]
+    if modifier.type != 'NODES':
+        return tuple(values)
+    # Blender 5.2+ exposes sockets as RNA structs, not modifier ID properties.
+    # An unassigned node group still has the properties field, but it is None.
+    if hasattr(modifier, 'properties'):
+        interface = modifier.properties
+        if interface is not None:
+            for direction in ('inputs', 'outputs'):
+                sockets = getattr(interface, direction)
+                for prop in sockets.bl_rna.properties:
+                    if prop.type != 'POINTER' or prop.identifier == 'rna_type':
+                        continue
+                    socket = getattr(sockets, prop.identifier)
+                    if socket is not None:
+                        values.append((direction, prop.identifier, _rna_state(socket, animated_paths)))
+        return tuple(values)
+    for name in modifier.keys():
         if name == '_RNA_UI':
             continue
         path = modifier.path_from_id() + '["' + bpy.utils.escape_identifier(name) + '"]'

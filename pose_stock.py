@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# Version: 1.230
+# Version: 1.231
 """Pose snapshots with selectable keyframe priority for camera stocks."""
 
 import json
@@ -264,4 +264,4 @@ def current_pose_records(scene, item):
 
 
 
-# Version Footer: 1.230
+# Version Footer: 1.231

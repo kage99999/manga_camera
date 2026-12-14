@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# Manga Camera 1.230: portable fisheye stock settings and safe restoration.
+# Manga Camera 1.231: portable fisheye stock settings and safe restoration.
 """Serialize working settings, never generated geometry or Blender RNA pointers."""
 
 import json
@@ -289,4 +289,4 @@ def apply(scene, camera, plan):
     scene.update_tag()
 
 
-# Version Footer: 1.230
+# Version Footer: 1.231

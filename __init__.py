@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 # ファイル名：__init__.py
 # 00漫画用Camera Position Manager
-# 変更点（1.230）:
-# - XMP付与レンダリング開始前にコンポジット出力先の不一致を警告
+# 変更点（1.231）:
+# - Blender 5.2以降で魚眼の自動範囲判定がジオメトリノードの読取時に止まる問題を修正
 
 bl_info = {
     "name": "00漫画用Camera Position Manager",
-    "version": (1, 0, 230),
+    "version": (1, 0, 231),
     "blender": (2, 80, 0),
     "category": "Object",
 }
@@ -59,5 +59,5 @@ def unregister():
 
 # -------------------------------
 # ファイル名：__init__.py
-# Version Footer: 1.230
+# Version Footer: 1.231
 # -------------------------------

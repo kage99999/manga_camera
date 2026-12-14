@@ -212,6 +212,70 @@ class FisheyeRegression(base.Regression):
         bevel.width = .05
         self.assertNotEqual(engine.targets.ensure_bounds_proxy(self.scene, target).session_uid, identity)
 
+    def test_camera_scope_repeated_toggle_and_geometry_nodes_inputs(self):
+        obj = self.new_mesh('CameraScopeNodes')
+        mod = obj.modifiers.new('OriginalNodes', 'NODES')
+        engine.targets._modifier_state(mod, set())  # Unassigned node group.
+        tree = bpy.data.node_groups.new('BoundsSource', 'GeometryNodeTree')
+        tree.interface.new_socket(name='Geometry', in_out='INPUT', socket_type='NodeSocketGeometry')
+        tree.interface.new_socket(name='Geometry', in_out='OUTPUT', socket_type='NodeSocketGeometry')
+        socket = tree.interface.new_socket(name='Offset', in_out='INPUT', socket_type='NodeSocketVector')
+        inputs = tree.nodes.new('NodeGroupInput')
+        output = tree.nodes.new('NodeGroupOutput')
+        shift = tree.nodes.new('GeometryNodeTransform')
+        tree.links.new(inputs.outputs['Geometry'], shift.inputs['Geometry'])
+        tree.links.new(inputs.outputs['Offset'], shift.inputs['Translation'])
+        tree.links.new(shift.outputs['Geometry'], output.inputs['Geometry'])
+        mod.node_group = tree
+        key = socket.identifier
+
+        def offset(m, value=None):
+            if hasattr(m, 'properties'):
+                field = getattr(m.properties.inputs, key)
+                if value is not None:
+                    field.value = value
+                return tuple(field.value)
+            if value is not None:
+                m[key] = value
+            return tuple(m[key])
+
+        def proxy():
+            return next(t.bounds_object for t in self.settings.targets if t.source == obj)
+
+        self.settings.enabled = False
+        self.settings.keep_bounds_helpers = True
+        self.settings.mode = 'MESH'
+        self.settings.effect_scope = 'CAMERA'
+        engine.setup_mesh(self.scene, obj)
+        self.assertEqual(bpy.ops.gyogan.toggle_preview(), {'FINISHED'})
+        uid = proxy().session_uid
+        self.assertEqual(bpy.ops.gyogan.toggle_preview(), {'FINISHED'})
+        engine.targets._proxy_states.clear()
+        self.assertEqual(bpy.ops.gyogan.toggle_preview(), {'FINISHED'})
+        self.assertEqual(proxy().session_uid, uid)
+        delta = (3.0, 0.0, 0.0)
+        offset(mod, delta)
+        obj.update_tag()
+        engine.targets.reconcile(self.scene)
+        self.assertNotEqual(proxy().session_uid, uid)
+        self.assertEqual(offset(proxy().modifiers[mod.name]), delta)
+        self.assertEqual(offset(mod), delta)
+
+        # Animation is evaluated on the copy too; frame changes must not replace it.
+        path = (getattr(mod.properties.inputs, key).path_from_id('value')
+                if hasattr(mod, 'properties') else mod.path_from_id() + f'["{key}"]')
+        self.assertTrue(obj.keyframe_insert(data_path=path, frame=1))
+        offset(mod, (5.0, 0.0, 0.0))
+        self.assertTrue(obj.keyframe_insert(data_path=path, frame=2))
+        self.scene.frame_set(1)
+        engine.targets.reconcile(self.scene)
+        animated_uid = proxy().session_uid
+        self.scene.frame_set(2)
+        engine.targets.reconcile(self.scene)
+        self.assertEqual(proxy().session_uid, animated_uid)
+        self.assertEqual(offset(proxy().modifiers[mod.name]), (5.0, 0.0, 0.0))
+        self.scene.frame_set(1)
+
     def test_restored_bounds_with_missing_evaluator_is_repaired(self):
         obj = self.new_mesh('UndoMissingEvaluator')
         target = engine.setup_mesh(self.scene, obj)
