@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 # ファイル名：__init__.py
 # 00漫画用Camera Position Manager
-# 変更点（1.229）:
-# - シーンコピー後の魚眼解除を保護し、共有メッシュのシーン専用化に対応
+# 変更点（1.230）:
+# - XMP付与レンダリング開始前にコンポジット出力先の不一致を警告
 
 bl_info = {
     "name": "00漫画用Camera Position Manager",
-    "version": (1, 0, 229),
+    "version": (1, 0, 230),
     "blender": (2, 80, 0),
     "category": "Object",
 }
@@ -59,5 +59,5 @@ def unregister():
 
 # -------------------------------
 # ファイル名：__init__.py
-# Version Footer: 1.229
+# Version Footer: 1.230
 # -------------------------------

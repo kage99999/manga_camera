@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# Version: 1.229
+# Version: 1.230
 """Per-viewport local-view snapshots and a non-rendering camera warning."""
 
 import bpy
@@ -195,4 +195,4 @@ def unregister():
                 area.tag_redraw()
 
 
-# Version Footer: 1.229
+# Version Footer: 1.230

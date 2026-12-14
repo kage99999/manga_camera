@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 # ファイル名：xmp_rendering.py
 # 00漫画用Camera Position Manager
-# 変更点（1.229）:
-# - 魚眼ドリーで表示されている位置と焦点距離をXMPへ反映
+# 変更点（1.230）:
+# - コンポジット出力先が設定フォルダ外の場合はレンダリング開始前に中止
 
 import bpy
 from bpy.app.handlers import persistent
@@ -25,7 +25,7 @@ from . import fisheye
 # =========================
 # 定数
 # =========================
-ADDON_VERSION_STR = "1.229"
+ADDON_VERSION_STR = "1.230"
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 _XMP_KEYWORD = "XML:com.adobe.xmp"
 _RENDER_OPERATOR_ID = "camera.render_with_xmp"
@@ -226,6 +226,68 @@ def _get_xmp_output_folder():
     return _resolve_target_folder(get_camera_data_manager().output_folder_path)
 
 
+def _output_path_conflict(scene, target_folder):
+    """Find enabled compositor outputs outside the recursively searched folder."""
+    if not target_folder or not scene.render.use_compositing:
+        return None
+    tree = getattr(scene, 'compositing_node_group', None)
+    if tree is None and getattr(scene, 'use_nodes', False):
+        tree = getattr(scene, 'node_tree', None)
+    if tree is None:
+        return None
+
+    def canonical(path):
+        return os.path.normcase(os.path.realpath(os.path.abspath(bpy.path.abspath(path))))
+
+    root = canonical(target_folder)
+    visited = set()
+
+    def walk(group):
+        if group.as_pointer() in visited:
+            return None
+        visited.add(group.as_pointer())
+        for node in group.nodes:
+            if node.mute:
+                continue
+            if node.bl_idname == 'CompositorNodeOutputFile':
+                if not any(socket.is_linked for socket in node.inputs):
+                    continue
+                directory = getattr(node, 'directory', getattr(node, 'base_path', ''))
+                if not directory:
+                    continue
+                base = canonical(directory)
+                names = ([getattr(node, 'file_name', '')] if hasattr(node, 'directory')
+                         else [slot.path for slot, socket in zip(node.file_slots, node.inputs)
+                               if socket.is_linked])
+                for name in names or ['']:
+                    filename = str(name or '').replace('\\', os.sep).replace('/', os.sep)
+                    output = canonical(os.path.join(base, filename))
+                    try:
+                        if os.path.commonpath((root, output)) != root:
+                            return node.name, output
+                    except ValueError:
+                        return node.name, output
+            child = getattr(node, 'node_tree', None)
+            if child:
+                conflict = walk(child)
+                if conflict:
+                    return conflict
+        return None
+
+    return walk(tree)
+
+
+def _warn_output_path(operator, context, conflict):
+    message = '設定の出力フォルダとコンポジット出力先が一致しないため中止しました'
+    operator.report({'WARNING'}, message)
+    if not bpy.app.background and context.window:
+        def draw(menu, _context):
+            menu.layout.label(text=message, icon='ERROR')
+            menu.layout.label(text='出力ノード: ' + conflict[0])
+            menu.layout.label(text='設定の出力フォルダと出力先を確認してください')
+        context.window_manager.popup_menu(draw, title='出力先が一致しません', icon='ERROR')
+
+
 def _filename_contains_current_frame(filename, frame_number):
     """ファイル名内の数字列が現在フレームと一致するか判定する"""
     try:
@@ -349,6 +411,11 @@ class OBJECT_OT_render_with_xmp(bpy.types.Operator):
     def _run_render_and_xmp(self, context):
         """レンダリング本体とXMP付与を実行する"""
         scene = context.scene
+        conflict = _output_path_conflict(scene, _get_xmp_output_folder())
+        if conflict:
+            _clear_status_text(context)
+            _warn_output_path(self, context, conflict)
+            return {'CANCELLED'}
         camera = _get_valid_scene_camera(scene, repair=True)
         if camera is None:
             self.report({'WARNING'}, "アクティブカメラが設定されていません")
@@ -407,6 +474,10 @@ class OBJECT_OT_render_with_xmp(bpy.types.Operator):
 
     def execute(self, context):
         scene = context.scene
+        conflict = _output_path_conflict(scene, _get_xmp_output_folder())
+        if conflict:
+            _warn_output_path(self, context, conflict)
+            return {'CANCELLED'}
         camera = _get_valid_scene_camera(scene, repair=True)
         if camera is None:
             self.report({'WARNING'}, "アクティブカメラが設定されていません")
@@ -569,5 +640,5 @@ def unregister_xmp_rendering():
 
 # -------------------------------
 # ファイル名：xmp_rendering.py
-# Version Footer: 1.229
+# Version Footer: 1.230
 # -------------------------------
